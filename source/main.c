@@ -1,192 +1,163 @@
-/* Akuji The Demon 3DS - versao redesenhada fiel EMBUTIDA no .cia.
-   Jogo completo em pt-BR sem arquivos de dados no SD: instalou,
-   jogou. Motor proprio (motor.c) desenha 400x240 nativo: tela de
-   cima cheia, sem barras, pixel nitido; tela de baixo
-   status/comandos pt-BR.
-   Musica e sons sintetizados no aparelho. Old/New 3DS, 2DS, 64MB. */
-#include <3ds.h>
-#include <citro2d.h>
-#include <citro3d.h>
-#include <math.h>
+/* Akuji The Demon - camada SDL2 (Android/R36S) sobre o motor final do 3DS.
+   Video 400x240 escalado, audio sintetizado, teclado/gamepad/touch. */
+#include <SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#define chdir _chdir
+#define mkdir(d,m) _mkdir(d)
+#else
+#include <unistd.h>
+#endif
 #include "motor.h"
-
-static C3D_RenderTarget *topT, *botT;
-static C2D_TextBuf buf;
-static C3D_Tex fbTex;
-static Tex3DS_SubTexture fbSub;
-static C2D_Image fbImg;
-
-static void texto(float x, float y, float s, u32 c, const char *t) {
-  C2D_Text tx; C2D_TextBufClear(buf); C2D_TextParse(&tx, buf, t);
-  C2D_TextOptimize(&tx);
-  C2D_DrawText(&tx, C2D_WithColor, x, y, 0.9f, s, s, c);
+#include "bgm.h"
+static SDL_GameController*pad=NULL;
+static SDL_Joystick*joy=NULL;
+typedef struct{SDL_FingerID id;float x,y;int ativo;}Toque;
+static Toque toques[16];
+static void abrir_pad(int idx){
+ if(pad)return;
+ if(SDL_IsGameController(idx)){pad=SDL_GameControllerOpen(idx);return;}
+ if(!joy)joy=SDL_JoystickOpen(idx);
 }
-/* sobe o framebuffer 400x240 p/ textura 512x256 (tiles 8x8 Morton) */
-static void subir_fb(void) {
-  uint32_t *fb = motor_fb();
-  uint32_t *dst = (uint32_t *)fbTex.data;
-  for (int y = 0; y < FB_H; y++)
-    for (int x = 0; x < FB_W; x++) {
-      int m = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) |
-              ((x & 4) << 2) | ((y & 4) << 3);
-      int off = ((y >> 3) * 64 + (x >> 3)) * 64 + m;
-      dst[off] = fb[y * FB_W + x];
-    }
-  C3D_TexFlush(&fbTex);
+static void toque_set(SDL_FingerID id,float x,float y,int ativo){
+ int livre=-1;
+ for(int i=0;i<16;i++){
+  if(toques[i].ativo&&toques[i].id==id){toques[i].x=x;toques[i].y=y;toques[i].ativo=ativo;return;}
+  if(!toques[i].ativo&&livre<0)livre=i;
+ }
+ if(ativo&&livre>=0){toques[livre].id=id;toques[livre].x=x;toques[livre].y=y;toques[livre].ativo=1;}
 }
-
-/* ---------- audio embutido: musica e sons sintetizados ---------- */
-static int g_ndsp = 0;
-static ndspWaveBuf g_musica_wb, g_som_wb[8];
-static void *g_musica_buf = NULL, *g_som_buf[8];
-static int dsp_disponivel(void) {
-  FILE *f = fopen("sdmc:/3ds/dspfirm.cdc", "rb");
-  if (!f) return 0;
-  fclose(f); return 1;
+static void aplicar_toque(Entrada*e,float nx,float ny){
+ float x=nx*FB_W,y=ny*FB_H;
+ if(x>=8&&x<=104&&y>=138&&y<=232){
+  if(x<44)e->esq=1; if(x>68)e->dir=1;
+  if(y<174)e->cima=1; if(y>196)e->baixo=1;
+ }
+ if(x>=336&&x<=392&&y>=148&&y<=204){e->pulo=1;e->confirma=1;}
+ if(x>=288&&x<=336&&y>=174&&y<=222){e->fogo=1;e->cancela=1;}
+ if(x>=306&&x<=348&&y>=120&&y<=162)e->especial=1;
+ if(x>=180&&x<=220&&y>=4&&y<=28)e->pausa=1;
 }
-static void audio_iniciar(void) {
-  if (!dsp_disponivel() || ndspInit() != 0) return;
-  ndspSetOutputMode(NDSP_OUTPUT_STEREO);
-  g_ndsp = 1;
+#ifdef AKUJI_TOUCH
+static void rect_fb(int x,int y,int w,int h){
+ uint32_t*fb=motor_fb();
+ for(int j=y;j<y+h&&j<FB_H;j++)for(int i=x;i<x+w&&i<FB_W;i++){
+  if(i<0||j<0)continue;
+  uint32_t p=fb[j*FB_W+i];
+  int r=((p>>24)&255),g=((p>>16)&255),b=((p>>8)&255);
+  r=(r+255)/2;g=(g+255)/2;b=(b+255)/2;
+  fb[j*FB_W+i]=((uint32_t)r<<24)|((uint32_t)g<<16)|((uint32_t)b<<8)|255;
+ }
 }
-/* 3 temas originais em loop (notas MIDI), clima de labirinto */
-static const int TEMAS[3][32] = {
- {57,60,64,60, 55,59,62,59, 53,57,60,57, 52,55,59,55,
-  57,60,64,67, 64,60,59,55, 53,57,62,59, 57,0,57,0},
- {62,65,69,65, 60,64,67,64, 58,62,65,62, 57,60,64,60,
-  62,65,69,72, 69,65,64,60, 58,62,67,64, 62,0,62,0},
- {50,53,57,53, 48,52,55,52, 46,50,53,50, 45,48,52,48,
-  50,53,57,60, 57,53,52,48, 46,50,55,52, 50,0,50,0}};
-static void tocar_musica(int faixa) {
-  if (!g_ndsp || faixa < 0 || faixa > 2) return;
-  int amostras = 22050 * 8;
-  int16_t *pcm = linearAlloc(amostras * 2);
-  if (!pcm) return;
-  for (int s = 0; s < amostras; s++) {
-    double t = s / 22050.0;
-    int passo = (int)(t * 4) % 32;
-    int nota = TEMAS[faixa][passo];
-    int baixo = TEMAS[faixa][passo & ~3] - 12;
-    double v = 0;
-    if (nota) {
-      double f = 440.0 * pow(2.0, (nota - 69) / 12.0);
-      double env = 1.0 - fmod(t * 4, 1.0) * 0.6;
-      v += sin(2 * M_PI * f * t) * 0.30 * env;
-      v += sin(2 * M_PI * f * 2 * t) * 0.08 * env;
-    }
-    if (baixo > 20) {
-      double f = 440.0 * pow(2.0, (baixo - 69) / 12.0);
-      v += sin(2 * M_PI * f * t) * 0.22;
-    }
-    if (v > 0.9) v = 0.9; if (v < -0.9) v = -0.9;
-    pcm[s] = (int16_t)(v * 32767);
+static void overlay(void){
+ rect_fb(40,142,32,88);rect_fb(12,170,88,32);
+ rect_fb(340,152,48,48);rect_fb(292,178,40,40);
+ rect_fb(310,124,34,34);rect_fb(186,8,28,12);
+}
+#endif
+static Entrada ler_entrada(SDL_Window*win){
+ Entrada e;memset(&e,0,sizeof(e));
+ const Uint8*k=SDL_GetKeyboardState(NULL);
+ if(k[SDL_SCANCODE_LEFT]||k[SDL_SCANCODE_A])e.esq=1;
+ if(k[SDL_SCANCODE_RIGHT]||k[SDL_SCANCODE_D])e.dir=1;
+ if(k[SDL_SCANCODE_UP]||k[SDL_SCANCODE_W])e.cima=1;
+ if(k[SDL_SCANCODE_DOWN]||k[SDL_SCANCODE_S])e.baixo=1;
+ if(k[SDL_SCANCODE_Z]||k[SDL_SCANCODE_SPACE]){e.pulo=1;e.confirma=1;}
+ if(k[SDL_SCANCODE_X]){e.fogo=1;e.cancela=1;}
+ if(k[SDL_SCANCODE_C])e.especial=1;
+ if(k[SDL_SCANCODE_RETURN]||k[SDL_SCANCODE_P])e.pausa=1;
+ if(pad){
+  if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_DPAD_LEFT))e.esq=1;
+  if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_DPAD_RIGHT))e.dir=1;
+  if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_DPAD_UP))e.cima=1;
+  if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_DPAD_DOWN))e.baixo=1;
+  Sint16 ax=SDL_GameControllerGetAxis(pad,SDL_CONTROLLER_AXIS_LEFTX);
+  Sint16 ay=SDL_GameControllerGetAxis(pad,SDL_CONTROLLER_AXIS_LEFTY);
+  if(ax<-12000)e.esq=1; if(ax>12000)e.dir=1;
+  if(ay<-12000)e.cima=1; if(ay>12000)e.baixo=1;
+  if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_A)){e.pulo=1;e.confirma=1;}
+  if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_B)){e.fogo=1;e.cancela=1;}
+  if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_X)||SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_Y))e.especial=1;
+  if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_START))e.pausa=1;
+  if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_BACK))e.cancela=1;
+ }else if(joy){
+  Uint8 hat=SDL_JoystickGetHat(joy,0);
+  if(hat&SDL_HAT_LEFT)e.esq=1; if(hat&SDL_HAT_RIGHT)e.dir=1;
+  if(hat&SDL_HAT_UP)e.cima=1; if(hat&SDL_HAT_DOWN)e.baixo=1;
+  Sint16 ax=SDL_JoystickGetAxis(joy,0),ay=SDL_JoystickGetAxis(joy,1);
+  if(ax<-12000)e.esq=1; if(ax>12000)e.dir=1;
+  if(ay<-12000)e.cima=1; if(ay>12000)e.baixo=1;
+  if(SDL_JoystickGetButton(joy,1)){e.pulo=1;e.confirma=1;}
+  if(SDL_JoystickGetButton(joy,0)){e.fogo=1;e.cancela=1;}
+  if(SDL_JoystickGetButton(joy,2)||SDL_JoystickGetButton(joy,3))e.especial=1;
+  if(SDL_JoystickGetButton(joy,7)||SDL_JoystickGetButton(joy,6))e.pausa=1;
+ }
+ (void)win;
+ for(int i=0;i<16;i++)if(toques[i].ativo)aplicar_toque(&e,toques[i].x,toques[i].y);
+ return e;
+}
+int main(int argc,char**argv){
+ (void)argc;(void)argv;
+ SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"0");
+ if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO|SDL_INIT_GAMECONTROLLER|SDL_INIT_JOYSTICK)!=0)return 1;
+ char*pref=SDL_GetPrefPath("DarknessMetal7","AkujiTheDemon");
+ const char*dir=".";
+ if(pref){if(chdir(pref)==0){dir=pref;mkdir("sdmc:",0777);}}
+ Uint32 flags=SDL_WINDOW_RESIZABLE;
+ if(!getenv("AKUJI_WINDOWED"))flags|=SDL_WINDOW_FULLSCREEN_DESKTOP;
+ SDL_Window*win=SDL_CreateWindow("Akuji The Demon",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,800,480,flags);
+ if(!win)return 1;
+ SDL_Renderer*ren=SDL_CreateRenderer(win,-1,SDL_RENDERER_ACCELERATED|SDL_RENDERER_PRESENTVSYNC);
+ if(!ren)ren=SDL_CreateRenderer(win,-1,SDL_RENDERER_SOFTWARE);
+ if(!ren)return 1;
+ SDL_RenderSetLogicalSize(ren,FB_W,FB_H);
+ SDL_Texture*tex=SDL_CreateTexture(ren,SDL_PIXELFORMAT_RGBA8888,SDL_TEXTUREACCESS_STREAMING,FB_W,FB_H);
+ if(!tex)return 1;
+ for(int i=0;i<SDL_NumJoysticks();i++)abrir_pad(i);
+ motor_iniciar(dir);
+ bgm_init();
+ int rodando=1;
+ while(rodando){
+  Uint32 inicio=SDL_GetTicks();
+  SDL_Event ev;
+  while(SDL_PollEvent(&ev)){
+   if(ev.type==SDL_QUIT)rodando=0;
+   else if(ev.type==SDL_KEYDOWN&&ev.key.keysym.sym==SDLK_ESCAPE)rodando=0;
+   else if(ev.type==SDL_CONTROLLERDEVICEADDED)abrir_pad(ev.cdevice.which);
+   else if(ev.type==SDL_JOYDEVICEADDED)abrir_pad(ev.jdevice.which);
+   else if(ev.type==SDL_FINGERDOWN||ev.type==SDL_FINGERMOTION)toque_set(ev.tfinger.fingerId,ev.tfinger.x,ev.tfinger.y,1);
+   else if(ev.type==SDL_FINGERUP)toque_set(ev.tfinger.fingerId,ev.tfinger.x,ev.tfinger.y,0);
+   else if(ev.type==SDL_MOUSEBUTTONDOWN||ev.type==SDL_MOUSEMOTION){
+    int ww=1,wh=1;SDL_GetWindowSize(win,&ww,&wh);
+    int down=(ev.type==SDL_MOUSEBUTTONDOWN)||(ev.motion.state&SDL_BUTTON_LMASK);
+    if(down)toque_set((SDL_FingerID)-1,(float)ev.button.x/ww,(float)ev.button.y/wh,1);
+   }
+   else if(ev.type==SDL_MOUSEBUTTONUP)toque_set((SDL_FingerID)-1,0,0,0);
   }
-  ndspChnReset(0);
-  if (g_musica_buf) linearFree(g_musica_buf);
-  g_musica_buf = pcm;
-  float mix[12] = {0.7f, 0.7f};
-  ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
-  ndspChnSetRate(0, 22050.0f);
-  ndspChnSetFormat(0, NDSP_FORMAT_MONO_PCM16);
-  ndspChnSetMix(0, mix);
-  DSP_FlushDataCache(pcm, amostras * 2);
-  memset(&g_musica_wb, 0, sizeof g_musica_wb);
-  g_musica_wb.data_vaddr = pcm;
-  g_musica_wb.nsamples = amostras;
-  g_musica_wb.looping = true;
-  ndspChnWaveBufAdd(0, &g_musica_wb);
-}
-static void tocar_som(int id) {
-  if (!g_ndsp || id < 0) return;
-  static const double FREQ[] = {880,520,300,180,990,1320,140,110,220};
-  double f0 = FREQ[id % 9];
-  int amostras = 22050 / 4;
-  int16_t *pcm = linearAlloc(amostras * 2);
-  if (!pcm) return;
-  for (int s = 0; s < amostras; s++) {
-    double t = s / 22050.0;
-    double f = f0 * (id == 1 || id == 4 || id == 5 ? 1.0 + t * 1.5 : 1.0 - t * 0.8);
-    double env = 1.0 - t * 4;
-    double v = sin(2 * M_PI * f * t) * 0.45 * env;
-    pcm[s] = (int16_t)(v * 32767);
-  }
-  static int canal = 1;
-  canal = 1 + (canal % 7);
-  ndspChnReset(canal);
-  if (g_som_buf[canal]) linearFree(g_som_buf[canal]);
-  g_som_buf[canal] = pcm;
-  float mix[12] = {0.8f, 0.8f};
-  ndspChnSetInterp(canal, NDSP_INTERP_LINEAR);
-  ndspChnSetRate(canal, 22050.0f);
-  ndspChnSetFormat(canal, NDSP_FORMAT_MONO_PCM16);
-  ndspChnSetMix(canal, mix);
-  DSP_FlushDataCache(pcm, amostras * 2);
-  memset(&g_som_wb[canal], 0, sizeof g_som_wb[canal]);
-  g_som_wb[canal].data_vaddr = pcm;
-  g_som_wb[canal].nsamples = amostras;
-  g_som_wb[canal].looping = false;
-  ndspChnWaveBufAdd(canal, &g_som_wb[canal]);
-}
-
-int main(void) {
-  gfxInitDefault();
-  C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-  C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
-  C2D_Prepare();
-  topT = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
-  botT = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
-  buf = C2D_TextBufNew(8192);
-  C3D_TexInit(&fbTex, 512, 256, GPU_RGBA8);
-  C3D_TexSetFilter(&fbTex, GPU_NEAREST, GPU_NEAREST); /* pixel nitido */
-  fbSub.width = FB_W; fbSub.height = FB_H;
-  fbSub.left = 0; fbSub.top = 1.0f;
-  fbSub.right = FB_W / 512.0f; fbSub.bottom = 1.0f - FB_H / 256.0f;
-  fbImg.tex = &fbTex; fbImg.subtex = &fbSub;
-
-  motor_iniciar(NULL); /* embutido: sem dados no SD */
-  audio_iniciar();
-
-  while (aptMainLoop()) {
-    hidScanInput();
-    u32 held = hidKeysHeld();
-    circlePosition cp; hidCircleRead(&cp);
-    Entrada in = {0};
-    in.esq = (held & KEY_LEFT) || cp.dx < -40;
-    in.dir = (held & KEY_RIGHT) || cp.dx > 40;
-    in.cima = (held & KEY_UP) || cp.dy > 40;
-    in.baixo = (held & KEY_DOWN) || cp.dy < -40;
-    in.pulo = !!(held & KEY_A);
-    in.fogo = !!(held & (KEY_B | KEY_X));
-    in.especial = !!(held & (KEY_R | KEY_Y));
-    in.pausa = !!(held & KEY_START);
-    in.confirma = !!(held & KEY_A);
-    in.cancela = !!(held & (KEY_B | KEY_SELECT));
-    motor_frame(in);
-    int musica = motor_musica_pedido();
-    if (musica >= 0) tocar_musica(musica);
-    int som;
-    while ((som = motor_som_pedido()) >= 0) tocar_som(som);
-
-    subir_fb();
-    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-    C2D_TargetClear(topT, C2D_Color32(20, 14, 40, 255));
-    C2D_SceneBegin(topT);
-    C2D_DrawImageAt(fbImg, 0, 0, 0.5f, NULL, 1.0f, 1.0f); /* 400x240 cheio */
-    C2D_TargetClear(botT, C2D_Color32(26, 18, 50, 255));
-    C2D_SceneBegin(botT);
-    char status[512];
-    snprintf(status, sizeof status, "%s", motor_status());
-    int y = 24; char *save = NULL;
-    for (char *l = strtok_r(status, "\n", &save); l;
-         l = strtok_r(NULL, "\n", &save), y += 26)
-      texto(24, y, 0.58f, C2D_Color32(255, 255, 255, 255), l);
-    C3D_FrameEnd(0);
-  }
-  if (g_ndsp) ndspExit();
-  C2D_TextBufDelete(buf);
-  C2D_Fini(); C3D_Fini(); gfxExit();
-  return 0;
+  Entrada e=ler_entrada(win);
+  motor_frame(e);
+  int mp=motor_musica_pedido(); if(mp>=0)bgm_musica(mp);
+  int sp=motor_som_pedido(); if(sp>=0)bgm_som(sp);
+#ifdef AKUJI_TOUCH
+  overlay();
+#endif
+  SDL_UpdateTexture(tex,NULL,motor_fb(),FB_W*4);
+  SDL_SetRenderDrawColor(ren,0,0,0,255);
+  SDL_RenderClear(ren);
+  SDL_RenderCopy(ren,tex,NULL,NULL);
+  SDL_RenderPresent(ren);
+  Uint32 gasto=SDL_GetTicks()-inicio;
+  if(gasto<16)SDL_Delay(16-gasto);
+ }
+ bgm_exit();
+ if(pad)SDL_GameControllerClose(pad);
+ if(joy)SDL_JoystickClose(joy);
+ SDL_DestroyTexture(tex);SDL_DestroyRenderer(ren);SDL_DestroyWindow(win);
+ if(pref)SDL_free(pref);
+ SDL_Quit();
+ return 0;
 }
